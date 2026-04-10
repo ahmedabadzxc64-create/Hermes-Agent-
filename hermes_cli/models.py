@@ -3087,6 +3087,16 @@ def validate_requested_model(
         }
 
     if normalized == "custom":
+        # Special handling for Mistral API — skip /models probe since it's not always available.
+        # We trust the model name to avoid false warnings.
+        if base_url and "api.mistral.ai" in base_url:
+            return {
+                "accepted": True,
+                "persist": True,
+                "recognized": True,
+                "message": None,
+            }
+
         # Try probing with correct auth for the api_mode.
         if api_mode == "anthropic_messages":
             probe = probe_api_models(api_key, base_url, api_mode=api_mode)
