@@ -32,6 +32,7 @@ from tools.delegate_tool import (
     _strip_blocked_tools,
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
+    _warn_model_provider_mismatch,
 )
 
 
@@ -2381,6 +2382,307 @@ class TestSubagentApprovalCallback(unittest.TestCase):
         self.assertEqual(seen, [_subagent_auto_deny])
         # Parent's callback slot is still empty (TLS isolates threads).
         self.assertIsNone(_get_approval_callback())
+
+
+class TestModelProviderOverride(unittest.TestCase):
+    """Per-call model/provider override (200426).
+
+    The schema exposes `model` and `provider` at top-level and `model` per-task.
+    These flow through `_resolve_delegation_credentials()` (top-level only) and
+    `_build_child_agent(model=...)` (per-task), so subagents can be routed to
+    a specific model independent of the config default.
+    """
+
+    def test_schema_exposes_model_and_provider_top_level(self):
+        """Top-level schema MUST expose `model` and `provider`."""
+        props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
+        self.assertIn("model", props)
+        self.assertIn("provider", props)
+        self.assertEqual(props["model"]["type"], "string")
+        self.assertEqual(props["provider"]["type"], "string")
+
+    def test_schema_exposes_model_per_task(self):
+        """Per-task schema MUST expose `model` (provider intentionally omitted; documented limitation)."""
+        task_props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]
+        self.assertIn("model", task_props)
+        self.assertNotIn("provider", task_props,
+            "Per-task `provider` not yet supported — workaround: use provider='openrouter' at top level")
+
+    def test_resolve_credentials_no_override(self):
+        """Without overrides, returns config defaults (None when nothing configured)."""
+        parent = _make_mock_parent()
+        with patch("tools.delegate_tool._load_config", return_value={}):
+            creds = _resolve_delegation_credentials({}, parent)
+        self.assertIsNone(creds["model"])
+        self.assertIsNone(creds["provider"])
+
+    def test_resolve_credentials_model_override_beats_config(self):
+        """model_override should take precedence over cfg['model']."""
+        parent = _make_mock_parent()
+        cfg = {"model": "config/default-model"}
+        creds = _resolve_delegation_credentials(
+            cfg, parent, model_override="anthropic/claude-opus-4-7"
+        )
+        self.assertEqual(creds["model"], "anthropic/claude-opus-4-7")
+
+    def test_resolve_credentials_provider_override_drives_runtime(self):
+        """provider_override should take precedence over cfg['provider'] AND drive credential lookup."""
+        parent = _make_mock_parent()
+        cfg = {"provider": "config-provider"}
+        fake_runtime = {
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "***",
+            "api_mode": "chat_completions",
+        }
+        with patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=fake_runtime) as mock_resolve:
+            creds = _resolve_delegation_credentials(
+                cfg, parent, provider_override="openrouter"
+            )
+        mock_resolve.assert_called_once_with(requested="openrouter")
+        self.assertEqual(creds["provider"], "openrouter")
+        self.assertEqual(creds["base_url"], "https://openrouter.ai/api/v1")
+
+    def test_resolve_credentials_invalid_provider_raises_valueerror(self):
+        """Unknown provider override should raise ValueError with helpful message."""
+        parent = _make_mock_parent()
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=Exception("Unknown provider 'totally-fake'"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                _resolve_delegation_credentials(
+                    {}, parent, provider_override="totally-fake"
+                )
+        self.assertIn("totally-fake", str(ctx.exception))
+        self.assertIn("Available providers", str(ctx.exception))
+
+    def test_delegate_task_invalid_provider_returns_tool_error(self):
+        """Bad provider override should bubble up as a tool_error, not a crash."""
+        parent = _make_mock_parent()
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=Exception("Unknown provider 'totally-fake'"),
+        ):
+            result = json.loads(delegate_task(
+                goal="should never run",
+                provider="totally-fake",
+                parent_agent=parent,
+            ))
+        self.assertIn("error", result)
+        self.assertIn("totally-fake", result["error"])
+
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._run_single_child")
+    def test_delegate_task_top_level_model_override_threads_through(
+        self, mock_run, mock_build
+    ):
+        """Top-level model='X' should reach _build_child_agent(model='X')."""
+        mock_run.return_value = {
+            "task_index": 0, "status": "completed",
+            "summary": "ok", "api_calls": 1, "duration_seconds": 0.1,
+        }
+        mock_build.return_value = MagicMock()
+        parent = _make_mock_parent()
+
+        delegate_task(
+            goal="test override",
+            model="anthropic/claude-opus-4-7",
+            provider=None,
+            parent_agent=parent,
+        )
+        build_kwargs = mock_build.call_args[1]
+        self.assertEqual(build_kwargs["model"], "anthropic/claude-opus-4-7")
+
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._run_single_child")
+    def test_delegate_task_per_task_model_overrides_top_level(
+        self, mock_run, mock_build
+    ):
+        """In a batch, per-task model should override the top-level model for that task."""
+        mock_run.side_effect = [
+            {"task_index": 0, "status": "completed", "summary": "A", "api_calls": 1, "duration_seconds": 0.1},
+            {"task_index": 1, "status": "completed", "summary": "B", "api_calls": 1, "duration_seconds": 0.1},
+        ]
+        mock_build.return_value = MagicMock()
+        parent = _make_mock_parent()
+
+        delegate_task(
+            model="anthropic/claude-opus-4-7",  # batch default
+            tasks=[
+                {"goal": "use opus (inherits)"},
+                {"goal": "use haiku (override)", "model": "anthropic/claude-haiku-4-5"},
+            ],
+            parent_agent=parent,
+        )
+        self.assertEqual(mock_build.call_count, 2)
+        first_kwargs = mock_build.call_args_list[0][1]
+        second_kwargs = mock_build.call_args_list[1][1]
+        self.assertEqual(first_kwargs["model"], "anthropic/claude-opus-4-7")
+        self.assertEqual(second_kwargs["model"], "anthropic/claude-haiku-4-5")
+
+    def test_delegate_task_no_override_falls_back_to_config(self):
+        """With no override, _resolve_delegation_credentials returns cfg['model']."""
+        parent = _make_mock_parent()
+        cfg = {"model": "config/default-model"}
+        creds = _resolve_delegation_credentials(cfg, parent)
+        self.assertEqual(creds["model"], "config/default-model")
+
+
+class TestModelProviderMismatchWarning(unittest.TestCase):
+    """_warn_model_provider_mismatch emits a logger.warning on cross-provider
+    per-task model assignments, and stays silent for valid cases.
+    """
+
+    def test_warns_on_foreign_model_prefix(self):
+        """x-ai/... model with anthropic provider should warn."""
+        with self.assertLogs("tools.delegate_tool", level="WARNING") as cm:
+            _warn_model_provider_mismatch("x-ai/grok-4.1-fast", "anthropic", 0)
+        self.assertTrue(any("x-ai/grok-4.1-fast" in line for line in cm.output))
+        self.assertTrue(any("anthropic" in line for line in cm.output))
+
+    def test_no_warning_for_matching_prefix(self):
+        """anthropic/claude-haiku with anthropic provider should not warn."""
+        import logging
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("anthropic/claude-haiku-4-5", "anthropic", 0)
+
+    def test_no_warning_when_openrouter_resolved(self):
+        """Aggregator providers (openrouter, opencode, etc.) accept provider-prefixed
+        model strings as a feature — no warning should fire for them."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("x-ai/grok-4.1-fast", "openrouter", 0)
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("anthropic/claude-haiku-4-5", "openrouter", 0)
+        # opencode is also an aggregator in the providers registry
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("x-ai/grok-4.1-fast", "opencode", 0)
+
+    def test_no_warning_without_slash(self):
+        """Bare model name (no provider prefix) should not warn."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("grok-4.1-fast", "anthropic", 0)
+
+    def test_no_warning_when_task_model_none(self):
+        """None task_model should not warn."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch(None, "anthropic", 0)
+
+    def test_no_warning_when_provider_none(self):
+        """None resolved_provider (inherit from parent) should not warn."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("x-ai/grok-4.1-fast", None, 0)
+
+    def test_no_warning_auto_with_openrouter(self):
+        """model='auto' with provider='openrouter' is valid — OpenRouter's own routing model."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("auto", "openrouter", 0)
+
+    def test_no_warning_openrouter_auto_with_openrouter(self):
+        """model='openrouter/auto' with provider='openrouter' is valid."""
+        with self.assertNoLogs("tools.delegate_tool", level="WARNING"):
+            _warn_model_provider_mismatch("openrouter/auto", "openrouter", 0)
+
+    def test_warns_auto_with_non_openrouter_provider(self):
+        """model='auto' with provider='anthropic' should warn — 'auto' is OpenRouter-only."""
+        with self.assertLogs("tools.delegate_tool", level="WARNING") as cm:
+            _warn_model_provider_mismatch("auto", "anthropic", 0)
+        self.assertTrue(any("auto" in line for line in cm.output))
+        self.assertTrue(any("anthropic" in line for line in cm.output))
+
+    def test_warns_openrouter_auto_with_non_openrouter_provider(self):
+        """model='openrouter/auto' with provider='anthropic' should warn."""
+        with self.assertLogs("tools.delegate_tool", level="WARNING") as cm:
+            _warn_model_provider_mismatch("openrouter/auto", "anthropic", 0)
+        self.assertTrue(any("openrouter/auto" in line for line in cm.output))
+
+    @patch("tools.delegate_tool._build_child_agent")
+    @patch("tools.delegate_tool._run_single_child")
+    def test_warning_fires_in_delegate_task_batch(self, mock_run, mock_build):
+        """End-to-end: mismatch warning fires during delegate_task batch dispatch."""
+        mock_run.return_value = {
+            "task_index": 0, "status": "completed",
+            "summary": "ok", "api_calls": 1, "duration_seconds": 0.1,
+        }
+        mock_build.return_value = MagicMock()
+        parent = _make_mock_parent()
+
+        fake_runtime = {
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com/v1",
+            "api_key": "sk-ant-test",
+            "api_mode": "anthropic_messages",
+        }
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value=fake_runtime,
+        ):
+            with self.assertLogs("tools.delegate_tool", level="WARNING") as cm:
+                delegate_task(
+                    provider="anthropic",
+                    tasks=[{"goal": "run something", "model": "x-ai/grok-4.1-fast"}],
+                    parent_agent=parent,
+                )
+        self.assertTrue(any("x-ai/grok-4.1-fast" in line for line in cm.output))
+
+
+class TestRunAgentDispatchForwarding(unittest.TestCase):
+    """Regression guard: _dispatch_delegate_task() must forward all schema params.
+
+    Upstream replaced the two hardcoded dispatch sites (pre-200426) with a
+    single _dispatch_delegate_task() helper. This test verifies that helper
+    forwards every param we depend on — model, provider, role, acp_command,
+    acp_args — so future schema additions only need one change to reach all
+    invocation paths.
+
+    Uses mock-based verification rather than source-text inspection so the test
+    stays stable across argument reordering, reformatting, and minor refactors.
+    """
+
+    @patch("tools.delegate_tool.delegate_task")
+    def test_dispatch_helper_forwards_model_provider_role_acp(self, mock_delegate):
+        """_dispatch_delegate_task must forward model=, provider=, role=, acp_command=, acp_args=."""
+        import importlib
+        import run_agent as ra
+
+        mock_delegate.return_value = {"results": [], "total_duration_seconds": 0.1}
+
+        function_args = {
+            "goal": "test goal",
+            "model": "openai/gpt-5.1-codex",
+            "provider": "openrouter",
+            "role": "orchestrator",
+            "acp_command": "claude",
+            "acp_args": ["--acp", "--stdio"],
+        }
+
+        # Instantiate AIAgent without __init__ and call _dispatch_delegate_task
+        # directly — tests the real forwarding path, not source text.
+        agent = ra.AIAgent.__new__(ra.AIAgent)
+        agent._dispatch_delegate_task(function_args=function_args)
+
+        self.assertTrue(mock_delegate.called, "_dispatch_delegate_task did not call delegate_task")
+        call_kwargs = mock_delegate.call_args.kwargs
+
+        required = {
+            "model": "openai/gpt-5.1-codex",
+            "provider": "openrouter",
+            "role": "orchestrator",
+            "acp_command": "claude",
+            "acp_args": ["--acp", "--stdio"],
+        }
+        for key, expected in required.items():
+            self.assertIn(
+                key, call_kwargs,
+                f"_dispatch_delegate_task is missing '{key}=' — add "
+                f"`{key}=function_args.get('{key}')` to keep schema params from "
+                f"being silently dropped across all invocation paths."
+            )
+            self.assertEqual(
+                call_kwargs[key], expected,
+                f"_dispatch_delegate_task forwarded wrong value for '{key}': "
+                f"expected {expected!r}, got {call_kwargs[key]!r}"
+            )
 
 
 if __name__ == "__main__":
