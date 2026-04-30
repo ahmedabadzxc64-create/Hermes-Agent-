@@ -1251,6 +1251,35 @@ def _run_single_child(
     Returns a structured result dict.
     """
     child_start = time.monotonic()
+    _receipt = None
+    _receipt_finalized = False
+
+    def _finalize_execution_receipt(
+        *,
+        status: str,
+        duration_seconds: float,
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
+        summary: str = "",
+        error: str = "",
+    ) -> None:
+        """Best-effort receipt finalization for delegated child execution."""
+        nonlocal _receipt_finalized
+        if _receipt is None or _receipt_finalized:
+            return
+        try:
+            from tools.execution_receipts import finalize_receipt
+
+            finalize_receipt(
+                _receipt,
+                status=status,
+                duration_seconds=duration_seconds,
+                tool_calls=tool_calls or [],
+                summary=summary[:500] if summary else "",
+                error=error[:500] if error else "",
+            )
+            _receipt_finalized = True
+        except Exception as exc:
+            logger.debug("Failed to finalize delegation execution receipt: %s", exc)
 
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, "tool_progress_callback", None)
@@ -1407,6 +1436,21 @@ def _run_single_child(
             list(file_state.known_reads(parent_task_id)) if parent_task_id else []
         )
 
+        try:
+            from tools.execution_receipts import create_receipt
+
+            _receipt = create_receipt(
+                task_id=child_task_id,
+                execution_path="delegation",
+                metadata={
+                    "goal": goal[:200] if isinstance(goal, str) else "",
+                    "task_index": task_index,
+                    "subagent_id": _subagent_id or "",
+                },
+            )
+        except Exception as exc:
+            logger.debug("Failed to create delegation execution receipt: %s", exc)
+
         # Run child with a hard timeout to prevent indefinite blocking
         # when the child's API call or tool-level HTTP request hangs.
         child_timeout = _get_child_timeout()
@@ -1513,6 +1557,11 @@ def _run_single_child(
             else:
                 _err = str(_timeout_exc)
 
+            _finalize_execution_receipt(
+                status="timeout" if is_timeout else "failed",
+                duration_seconds=duration,
+                error=_err,
+            )
             return {
                 "task_index": task_index,
                 "status": "timeout" if is_timeout else "error",
@@ -1734,11 +1783,24 @@ def _run_single_child(
             except Exception as e:
                 logger.debug("Progress callback completion failed: %s", e)
 
+        _finalize_execution_receipt(
+            status="cancelled" if status == "interrupted" else status,
+            duration_seconds=duration,
+            tool_calls=tool_trace,
+            summary=summary,
+            error=entry.get("error", ""),
+        )
+
         return entry
 
     except Exception as exc:
         duration = round(time.monotonic() - child_start, 2)
         logging.exception(f"[subagent-{task_index}] failed")
+        _finalize_execution_receipt(
+            status="failed",
+            duration_seconds=duration,
+            error=str(exc),
+        )
         if child_progress_cb:
             try:
                 child_progress_cb(
