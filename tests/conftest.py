@@ -27,7 +27,6 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -187,6 +186,7 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_REDACT_SECRETS",
     "HERMES_BACKGROUND_NOTIFICATIONS",
     "HERMES_EXEC_ASK",
+    "HERMES_CRON_SESSION",
     "HERMES_HOME_MODE",
     "TERMINAL_CWD",
     "TERMINAL_ENV",
@@ -198,6 +198,11 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "TERMINAL_DOCKER_RUN_AS_HOST_USER",
     "BROWSER_CDP_URL",
     "CAMOFOX_URL",
+    # Terminal backend selectors are process-global and can leak between tests
+    # in a reused xdist worker, changing check_terminal_requirements() results.
+    "TERMINAL_ENV",
+    "TERMINAL_CWD",
+    "TERMINAL_MODAL_MODE",
     # Platform allowlists — not credentials, but if set from any source
     # (user shell, earlier leaky test, CI env), they change gateway auth
     # behavior and flake button-authorization tests.
@@ -338,13 +343,67 @@ def _reset_module_state():
     that don't exist yet (test collection before production import) are
     skipped silently — production import later creates fresh empty state.
     """
-    # --- logging — quiet/one-shot paths mutate process-global logger state ---
+    # --- logging — legacy tests sometimes mutate global logging state.
+    # Re-enable global logging threshold and undo per-logger "disabled" flags
+    # so caplog assertions are not affected by earlier tests on the same worker.
     logging.disable(logging.NOTSET)
+    try:
+        for _name, _obj in logging.root.manager.loggerDict.items():
+            if isinstance(_obj, logging.Logger):
+                _obj.disabled = False
+                # AIAgent quiet-mode tests intentionally raise project logger
+                # thresholds (``hermes_cli``, ``tools``, ``run_agent``, ...)
+                # to ERROR.  xdist workers reuse processes, so reset project
+                # loggers before the next test or caplog WARNING assertions
+                # silently miss records.
+                if _name == "run_agent" or _name.startswith((
+                    "agent",
+                    "cron",
+                    "gateway",
+                    "hermes_cli",
+                    "tools",
+                    "trajectory_compressor",
+                    "tui_gateway",
+                )):
+                    _obj.setLevel(logging.NOTSET)
+                    _obj.propagate = True
+    except Exception:
+        pass
     for _logger_name in ("tools", "run_agent", "trajectory_compressor", "cron", "hermes_cli"):
         _logger = logging.getLogger(_logger_name)
         _logger.disabled = False
         _logger.setLevel(logging.NOTSET)
         _logger.propagate = True
+
+    # --- hermes_constants — environment detection caches shared by helpers ---
+    try:
+        import hermes_constants as _hc_mod
+        _hc_mod._wsl_detected = None
+        _hc_mod._container_detected = None
+    except Exception:
+        pass
+    # Some tests remove/re-import hermes_constants.  Modules that imported the
+    # old function object (for example hermes_cli.clipboard._is_wsl) keep that
+    # function's original globals dict, so also reset the cached values through
+    # the imported function object when present.
+    try:
+        from hermes_cli import clipboard as _clipboard_mod
+        _clipboard_mod._is_wsl.__globals__["_wsl_detected"] = None
+        _clipboard_mod._is_wsl.__globals__["_container_detected"] = None
+    except Exception:
+        pass
+
+    # --- hermes_cli.config — path/value caches are keyed by patched paths and
+    # env-sensitive expanded values. Clear per test to prevent monkeypatched
+    # config/env paths from reusing another test's cached config on the same
+    # xdist worker.
+    try:
+        from hermes_cli import config as _cli_config_mod
+        _cli_config_mod._LOAD_CONFIG_CACHE.clear()
+        _cli_config_mod._RAW_CONFIG_CACHE.clear()
+        _cli_config_mod._LAST_EXPANDED_CONFIG_BY_PATH.clear()
+    except Exception:
+        pass
 
     # --- tools.approval — the single biggest source of cross-test pollution ---
     try:
@@ -440,7 +499,35 @@ def _reset_module_state():
     except Exception:
         pass
 
-    yield
+    # --- tools.terminal_tool — live environment maps are process-global ---
+    # Stale entries here override TERMINAL_CWD in file_tools._resolve_path(),
+    # causing relative paths to resolve against an old repo/workdir.
+    try:
+        from tools import terminal_tool as _tt_mod
+        with _tt_mod._env_lock:
+            _tt_mod._active_environments.clear()
+            _tt_mod._last_activity.clear()
+        _tt_mod._task_env_overrides.clear()
+        with _tt_mod._creation_locks_lock:
+            _tt_mod._creation_locks.clear()
+    except Exception:
+        pass
+
+    # --- tools.browser_tool — cached probes leak across tests ---
+    # _run_browser_command short-circuits before _write_owner_pid when a stale
+    # cached Chromium-missing result survives from an earlier test.
+    try:
+        from tools import browser_tool as _bt_mod
+        _bt_mod._cached_chromium_installed = None
+        _bt_mod._cached_cloud_provider = None
+        _bt_mod._cloud_provider_resolved = False
+    except Exception:
+        pass
+
+    try:
+        yield
+    finally:
+        logging.disable(logging.NOTSET)
 
 
 @pytest.fixture()

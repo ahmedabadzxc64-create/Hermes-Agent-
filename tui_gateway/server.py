@@ -471,12 +471,11 @@ def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
 def _start_agent_build(sid: str, session: dict) -> None:
     """Start building the real AIAgent for a TUI session, once.
 
-    Classic `hermes` shows the prompt before constructing AIAgent; the TUI used
-    to eagerly build it during session.create, making startup feel blocked on
-    tool discovery/model metadata even though the composer was visible.  Keep
-    the shell responsive by deferring this work until the first prompt (or any
-    command that actually needs the agent), while retaining the same ready/error
-    event contract for the frontend.
+    Build work happens in a daemon thread so session.create can still return a
+    lightweight session immediately.  Starting that worker during session.create
+    (instead of via a zero-delay timer) keeps startup responsive while avoiding
+    a create → close race where the timer can observe the session already gone
+    and skip the worker cleanup path.
     """
     ready = session.get("agent_ready")
     if ready is None:
@@ -1931,18 +1930,11 @@ def _(rid, params: dict) -> dict:
         "transport": current_transport() or _stdio_transport,
     }
 
-    # Return the lightweight session immediately so Ink can paint the composer
-    # + skeleton panel, then build the real AIAgent just after this response is
-    # flushed.  This keeps startup responsive while still hydrating tools/skills
-    # without requiring the user to submit a first prompt.
-    def _deferred_build() -> None:
-        session = _sessions.get(sid)
-        if session is not None:
-            _start_agent_build(sid, session)
-
-    build_timer = threading.Timer(0.05, _deferred_build)
-    build_timer.daemon = True
-    build_timer.start()
+    # Start the real AIAgent build immediately in its own worker. The worker
+    # is non-blocking, and scheduling it before returning closes the create →
+    # close race where a timer callback could observe the session already gone
+    # and skip the cleanup path entirely.
+    _start_agent_build(sid, _sessions[sid])
 
     return _ok(
         rid,
@@ -2069,9 +2061,14 @@ def _(rid, params: dict) -> dict:
     try:
         db.reopen_session(target)
         history = db.get_messages_as_conversation(target)
-        display_history = db.get_messages_as_conversation(
-            target, include_ancestors=True
-        )
+        try:
+            display_history = db.get_messages_as_conversation(
+                target, include_ancestors=True
+            )
+        except TypeError as exc:
+            if "include_ancestors" not in str(exc):
+                raise
+            display_history = db.get_messages_as_conversation(target)
         messages = _history_to_messages(display_history)
         tokens = _set_session_context(target)
         try:
@@ -2215,9 +2212,14 @@ def _(rid, params: dict) -> dict:
     db = _get_db()
     if db is not None and session.get("session_key"):
         try:
-            history = db.get_messages_as_conversation(
-                session["session_key"], include_ancestors=True
-            )
+            try:
+                history = db.get_messages_as_conversation(
+                    session["session_key"], include_ancestors=True
+                )
+            except TypeError as exc:
+                if "include_ancestors" not in str(exc):
+                    raise
+                history = db.get_messages_as_conversation(session["session_key"])
         except Exception:
             pass
     return _ok(
