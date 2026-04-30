@@ -678,6 +678,11 @@ def _socket_safe_tmpdir() -> str:
 # Stores: session_name (always), bb_session_id + cdp_url (cloud mode only)
 _active_sessions: Dict[str, Dict[str, str]] = {}  # session_key -> {session_name, ...}
 _recording_sessions: set = set()  # session_keys with active recordings
+_live_cdp_task_warning = (
+    "Live Chrome via /browser connect is shared-state and does not support multiple "
+    "concurrent browser tasks safely. Finish the existing browser task or disconnect "
+    "from live Chrome before starting another."
+)
 
 # Tracks the most recent session_key used per task_id. Set by browser_navigate()
 # after it chooses a backend for a URL; read by every non-nav browser tool
@@ -1200,22 +1205,41 @@ def _get_session_info(task_id: Optional[str] = None) -> Dict[str, str]:
     # Update activity timestamp for this session
     _update_session_activity(task_id)
 
-    with _cleanup_lock:
-        # Check if we already have a session for this task
-        if task_id in _active_sessions:
-            return _active_sessions[task_id]
-
     # Hybrid routing: session keys ending with ``::local`` force a local
     # Chromium regardless of the globally-configured cloud provider.  Public
     # URLs in the same conversation continue to use the cloud session under
     # the bare task_id key.
     force_local = _is_local_sidecar_key(task_id)
+    cdp_override = _get_cdp_override()
+
+    if cdp_override and not force_local:
+        with _cleanup_lock:
+            # Check and insert the live-CDP session under one lock. Otherwise two
+            # simultaneous browser tasks can both observe no active live-CDP task
+            # and create overlapping wrappers around the same shared Chrome.
+            if task_id in _active_sessions:
+                return _active_sessions[task_id]
+            live_cdp_tasks = [
+                active_task_id
+                for active_task_id, info in _active_sessions.items()
+                if active_task_id != task_id and info.get("features", {}).get("cdp_override")
+            ]
+            if live_cdp_tasks:
+                raise RuntimeError(
+                    f"{_live_cdp_task_warning} Active live browser task(s): {', '.join(sorted(live_cdp_tasks))}"
+                )
+            session_info = _create_cdp_session(task_id, cdp_override)
+            _active_sessions[task_id] = session_info
+        _ensure_cdp_supervisor(task_id)
+        return session_info
+
+    with _cleanup_lock:
+        # Check if we already have a session for this task.
+        if task_id in _active_sessions:
+            return _active_sessions[task_id]
 
     # Create session outside the lock (network call in cloud mode)
-    cdp_override = _get_cdp_override()
-    if cdp_override and not force_local:
-        session_info = _create_cdp_session(task_id, cdp_override)
-    elif force_local:
+    if force_local:
         session_info = _create_local_session(task_id)
     else:
         provider = _get_cloud_provider()
@@ -1758,7 +1782,13 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
 
     # Get session info to check if this is a new session
     # (will create one with features logged if not exists)
-    session_info = _get_session_info(nav_session_key)
+    try:
+        session_info = _get_session_info(nav_session_key)
+    except Exception as e:
+        return json.dumps({
+            "success": False,
+            "error": f"Failed to create browser session: {str(e)}"
+        }, ensure_ascii=False)
     is_first_nav = session_info.get("_first_nav", True)
 
     # Auto-start recording if configured and this is first navigation
