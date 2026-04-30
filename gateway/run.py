@@ -1254,6 +1254,72 @@ class GatewayRunner:
             thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
         )
 
+    def _classify_source_kind(self, source) -> str:
+        """Classify an inbound source for ``model.routes`` ``source_kind`` match.
+
+        Returns one of ``"owner"``, ``"hub_peer"``, ``"stranger"``, or ``""``
+        when the source is absent/unclassifiable. Classification is coarse —
+        detail lives in config, not here.
+
+        * ``owner`` — DM whose chat_id matches a configured home channel.
+        * ``hub_peer`` — any inbound from the ``hub`` platform (detected by
+          platform-value string so no hard dependency on a ``Platform.HUB``
+          enum member).
+        * ``stranger`` — any other inbound.
+        """
+        if source is None:
+            return ""
+        platform = getattr(source, "platform", None)
+        if platform is None:
+            return ""
+
+        try:
+            if str(getattr(platform, "value", "")).lower() == "hub":
+                return "hub_peer"
+        except Exception:
+            pass
+
+        try:
+            cfg = getattr(self, "config", None)
+            get_hc = getattr(cfg, "get_home_channel", None) if cfg is not None else None
+            if callable(get_hc):
+                hc = get_hc(platform)
+                if hc is not None and getattr(source, "chat_type", None) == "dm":
+                    if str(getattr(source, "chat_id", "")) == str(getattr(hc, "chat_id", "")):
+                        return "owner"
+        except Exception:
+            pass
+
+        return "stranger"
+
+    # Transports where inbound events carry caller-supplied fields and the
+    # platform doesn't enforce sender identity — user_id is suppressed from
+    # the routing context for these so a spoofed value can't match a
+    # ``match: {user_id: ...}`` route.
+    _ROUTING_CTX_UNTRUSTED_IDENTITY = frozenset({"webhook", "api_server"})
+
+    def _build_routing_context(self, source) -> Dict[str, Any]:
+        """Build the context dict passed to ``apply_route`` for this source."""
+        if source is None:
+            return {}
+        platform = getattr(source, "platform", None)
+        platform_value = ""
+        try:
+            platform_value = str(getattr(platform, "value", "")).lower() if platform is not None else ""
+        except Exception:
+            platform_value = ""
+        context: Dict[str, Any] = {
+            "platform": platform_value,
+            "source_kind": self._classify_source_kind(source),
+        }
+        # Expose user_id so routes can match on per-sender identity — but
+        # only for trusted-identity transports (see class attribute above).
+        if platform_value and platform_value not in self._ROUTING_CTX_UNTRUSTED_IDENTITY:
+            uid = getattr(source, "user_id", None)
+            if uid:
+                context["user_id"] = str(uid)
+        return context
+
     def _resolve_session_agent_runtime(
         self,
         *,
@@ -1325,6 +1391,25 @@ class GatewayRunner:
                     )
             except Exception:
                 pass
+
+        # Apply ``model.routes`` as the final layer. Stacks below session
+        # /model overrides (already applied above) and above base config.
+        # Supports legacy ``model.platforms.*`` and ``model.by_source.*``
+        # shorthand via the normalizer inside ``apply_route``. Silent
+        # fallback on exception — never blocks a turn.
+        try:
+            from agent.smart_model_routing import apply_route
+            model_config = None
+            if isinstance(user_config, dict):
+                _m = user_config.get("model")
+                if isinstance(_m, dict):
+                    model_config = _m
+            context = self._build_routing_context(source)
+            model, runtime_kwargs = apply_route(
+                model, runtime_kwargs, model_config, context,
+            )
+        except Exception as _exc:
+            logger.debug("apply_route failed (ignored): %s", _exc)
 
         return model, runtime_kwargs
 
