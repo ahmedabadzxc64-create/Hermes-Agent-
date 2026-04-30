@@ -454,6 +454,18 @@ class SessionEntry:
     # restarts — prevents redundant finalization runs.
     expiry_finalized: bool = False
 
+    # Set by reset_session() when the user explicitly sends /new.
+    # Consumed once by the message handler to trigger skill re-injection.
+    # Avoids the race where updated_at diverges from created_at before the
+    # next message arrives, causing _is_new_session = False (issue #6508).
+    is_fresh_reset: bool = False
+
+    # Set by reset_session() when the user explicitly sends /new.
+    # Consumed once by the message handler to trigger skill re-injection.
+    # Avoids the race where updated_at diverges from created_at before the
+    # next message arrives, causing _is_new_session = False (issue #6508).
+    is_fresh_reset: bool = False
+
     # When True the next call to get_or_create_session() will auto-reset
     # this session (create a new session_id) so the user starts fresh.
     # Set by /stop to break stuck-resume loops (#7536).
@@ -497,6 +509,7 @@ class SessionEntry:
                 if self.last_resume_marked_at
                 else None
             ),
+            "is_fresh_reset": self.is_fresh_reset,
         }
         if self.origin:
             result["origin"] = self.origin.to_dict()
@@ -545,6 +558,7 @@ class SessionEntry:
             resume_pending=data.get("resume_pending", False),
             resume_reason=data.get("resume_reason"),
             last_resume_marked_at=last_resume_marked_at,
+            is_fresh_reset=data.get("is_fresh_reset", False),
         )
 
 
@@ -1121,6 +1135,7 @@ class SessionStore:
                 display_name=old_entry.display_name,
                 platform=old_entry.platform,
                 chat_type=old_entry.chat_type,
+                is_fresh_reset=True,
             )
 
             self._entries[session_key] = new_entry
