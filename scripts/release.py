@@ -95,6 +95,7 @@ AUTHOR_MAP = {
     "julia@alexland.us": "alexg0bot",
     "christian@scheid.tech": "scheidti",
     "1060770+benjaminsehl@users.noreply.github.com": "benjaminsehl",
+    "kagura.agent.ai@gmail.com": "kagura-agent",
     "nerijusn76@gmail.com": "Nerijusas",
     "itonov@proton.me": "Ito-69",
     "glesstech@gmail.com": "georgeglessner",
