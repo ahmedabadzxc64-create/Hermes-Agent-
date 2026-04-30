@@ -1802,6 +1802,14 @@ class AIAgent:
         compression_enabled = str(_compression_cfg.get("enabled", True)).lower() in ("true", "1", "yes")
         compression_target_ratio = float(_compression_cfg.get("target_ratio", 0.20))
         compression_protect_last = int(_compression_cfg.get("protect_last_n", 20))
+        try:
+            _threshold_tokens_cfg = _compression_cfg.get("threshold_tokens")
+            compression_threshold_tokens = int(_threshold_tokens_cfg) if _threshold_tokens_cfg is not None else None
+            if compression_threshold_tokens is not None and compression_threshold_tokens <= 0:
+                compression_threshold_tokens = None
+        except (TypeError, ValueError):
+            compression_threshold_tokens = None
+        self._compression_threshold_tokens_config = compression_threshold_tokens
 
         # Read optional explicit context_length override for the auxiliary
         # compression model. Custom endpoints often cannot report this via
@@ -1985,6 +1993,7 @@ class AIAgent:
                 config_context_length=_config_context_length,
                 provider=self.provider,
                 api_mode=self.api_mode,
+                threshold_tokens_override=self._compression_threshold_tokens_config,
             )
         self.compression_enabled = compression_enabled
 
