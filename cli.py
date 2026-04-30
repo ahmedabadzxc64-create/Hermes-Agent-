@@ -8218,13 +8218,8 @@ class HermesCLI:
         # _voice_message_prefix property and its usage in _process_message().
 
         tts_status = " (TTS enabled)" if self._voice_tts else ""
-        try:
-            from hermes_cli.config import load_config
-            _raw_ptt = load_config().get("voice", {}).get("record_key", "ctrl+b")
-            _ptt_key = _raw_ptt.lower().replace("ctrl+", "c-").replace("alt+", "a-")
-        except Exception:
-            _ptt_key = "c-b"
-        _ptt_display = _ptt_key.replace("c-", "Ctrl+").upper()
+        from hermes_cli.voice_record_key import resolve as _resolve_ptt
+        _ptt_display = _resolve_ptt()[1]
         _cprint(f"\n{_ACCENT}Voice mode enabled{tts_status}{_RST}")
         _cprint(f"  {_DIM}{_ptt_display} to start/stop recording{_RST}")
         _cprint(f"  {_DIM}/voice tts  to toggle speech output{_RST}")
@@ -8290,8 +8285,8 @@ class HermesCLI:
         _cprint(f"  Mode:      {'ON' if self._voice_mode else 'OFF'}")
         _cprint(f"  TTS:       {'ON' if self._voice_tts else 'OFF'}")
         _cprint(f"  Recording: {'YES' if self._voice_recording else 'no'}")
-        _raw_key = load_config().get("voice", {}).get("record_key", "ctrl+b")
-        _display_key = _raw_key.replace("ctrl+", "Ctrl+").upper() if "ctrl+" in _raw_key.lower() else _raw_key
+        from hermes_cli.voice_record_key import resolve as _resolve_ptt
+        _display_key = _resolve_ptt()[1]
         _cprint(f"  Record key: {_display_key}")
         _cprint(f"\n  {_BOLD}Requirements:{_RST}")
         for line in reqs["details"].split("\n"):
@@ -10185,16 +10180,17 @@ class HermesCLI:
             run_in_terminal(_suspend)
 
         # Voice push-to-talk key: configurable via config.yaml (voice.record_key)
-        # Default: Ctrl+B (avoids conflict with Ctrl+R readline reverse-search)
-        # Config uses "ctrl+b" format; prompt_toolkit expects "c-b" format.
-        try:
-            from hermes_cli.config import load_config
-            _raw_key = load_config().get("voice", {}).get("record_key", "ctrl+b")
-            _voice_key = _raw_key.lower().replace("ctrl+", "c-").replace("alt+", "a-")
-        except Exception:
-            _voice_key = "c-b"
+        # Default: Ctrl+B (avoids conflict with Ctrl+R readline reverse-search).
+        # Config uses "ctrl+b" / "alt+space" form; prompt_toolkit wants
+        # "c-b" or an ("escape", key) sequence — the helper handles the
+        # translation and the alt+ → escape-prefix dance.
+        from hermes_cli.voice_record_key import (
+            DEFAULT as _DEFAULT_VOICE_RECORD_KEY,
+            parse as _parse_voice_record_key,
+            resolve as _resolve_voice_record_key,
+        )
+        _voice_keys, _voice_display = _resolve_voice_record_key()
 
-        @kb.add(_voice_key)
         def handle_voice_record(event):
             """Toggle voice recording when voice mode is active.
 
@@ -10253,6 +10249,18 @@ class HermesCLI:
 
                 threading.Thread(target=_start_recording, daemon=True).start()
                 event.app.invalidate()
+
+        try:
+            kb.add(*_voice_keys)(handle_voice_record)
+        except Exception as exc:
+            logger.warning(
+                "Failed to register voice.record_key %r; falling back to %s: %s",
+                _voice_display,
+                _DEFAULT_VOICE_RECORD_KEY,
+                exc,
+            )
+            kb.add(*_parse_voice_record_key(_DEFAULT_VOICE_RECORD_KEY)[0])(handle_voice_record)
+
         from prompt_toolkit.keys import Keys
 
         @kb.add(Keys.BracketedPaste, eager=True)
