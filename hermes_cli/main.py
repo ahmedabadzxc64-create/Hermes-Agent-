@@ -49,6 +49,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -5398,7 +5399,7 @@ def _warn_stale_dashboard_processes() -> None:
                 capture_output=True, text=True, timeout=10,
             )
             if result.returncode == 0:
-                for line in result.stdout.split("\n"):
+                for line in (getattr(result, "stdout", "") or "").split("\n"):
                     stripped = line.strip()
                     if not stripped or "grep" in stripped:
                         continue
@@ -5413,7 +5414,8 @@ def _warn_stale_dashboard_processes() -> None:
                     if (any(p in command for p in patterns)
                             and pid != self_pid):
                         dashboard_pids.append(pid)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except Exception as e:
+        logger.debug("Dashboard process scan during update failed: %s", e)
         return
 
     if not dashboard_pids:
@@ -5565,6 +5567,293 @@ def _update_via_zip(args):
     print()
     print("✓ Update complete!")
     _warn_stale_dashboard_processes()
+
+
+@dataclass(frozen=True)
+class UpdateSnapshot:
+    head_before: str
+    branch_before: str
+    upstream_ref: str
+    upstream_head_before: str
+    status_short: str
+    ahead_commits: list[str]
+    ahead_count: int
+    dirty_tree: bool
+
+
+@dataclass(frozen=True)
+class UpdateReplayResult:
+    skipped_commits: list[str]
+    replayed_commits: list[str]
+    conflicted_commit: str | None
+    succeeded: bool
+
+
+def collect_update_snapshot(
+    git_cmd: list[str], cwd: Path, upstream_ref: str = "origin/main"
+) -> UpdateSnapshot:
+    branch_before = subprocess.run(
+        git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    head_before = subprocess.run(
+        git_cmd + ["rev-parse", "HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    upstream_head_before = subprocess.run(
+        git_cmd + ["rev-parse", upstream_ref],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    status_short = subprocess.run(
+        git_cmd + ["status", "--porcelain"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    ahead_commits = subprocess.run(
+        git_cmd + ["rev-list", "--reverse", f"{upstream_ref}..HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    ahead_count = len(ahead_commits)
+    dirty_tree = bool(status_short)
+    return UpdateSnapshot(
+        head_before=head_before,
+        branch_before=branch_before,
+        upstream_ref=upstream_ref,
+        upstream_head_before=upstream_head_before,
+        status_short=status_short,
+        ahead_commits=ahead_commits,
+        ahead_count=ahead_count,
+        dirty_tree=dirty_tree,
+    )
+
+
+def create_update_rescue_ref(
+    git_cmd: list[str],
+    cwd: Path,
+    snapshot: UpdateSnapshot,
+    prefix: str = "refs/hermes/update-rescue",
+) -> str | None:
+    if snapshot.ahead_count == 0:
+        return None
+
+    from datetime import datetime, timezone
+
+    rescue_ref = f"{prefix}/{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{snapshot.head_before[:8]}"
+    subprocess.run(
+        git_cmd + ["update-ref", rescue_ref, snapshot.head_before],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return rescue_ref
+
+
+def replay_missing_update_commits(
+    git_cmd: list[str],
+    cwd: Path,
+    update_snapshot: UpdateSnapshot,
+    update_rescue_ref: str | None,
+) -> UpdateReplayResult:
+    if update_rescue_ref is None:
+        return UpdateReplayResult(
+            skipped_commits=[],
+            replayed_commits=[],
+            conflicted_commit=None,
+            succeeded=True,
+        )
+
+    cherry_result = subprocess.run(
+        git_cmd + ["cherry", "origin/main", update_rescue_ref],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    cherry_status: dict[str, str] = {}
+    for line in cherry_result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cherry_status[line[1:].strip()] = line[0]
+
+    skipped_commits: list[str] = []
+    replay_candidates: list[tuple[str, str | None]] = []
+    seen_patch_ids: set[str] = set()
+    for commit in update_snapshot.ahead_commits:
+        patch_id = _update_commit_patch_id(git_cmd, cwd, commit)
+        if patch_id and patch_id in seen_patch_ids:
+            skipped_commits.append(commit)
+            continue
+        status = cherry_status.get(commit)
+        if status == "-":
+            skipped_commits.append(commit)
+            if patch_id:
+                seen_patch_ids.add(patch_id)
+        elif status == "+":
+            replay_candidates.append((commit, patch_id))
+            if patch_id:
+                seen_patch_ids.add(patch_id)
+
+    replayed_commits: list[str] = []
+    for commit, patch_id in replay_candidates:
+        pick_result = subprocess.run(
+            git_cmd + ["cherry-pick", commit],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+        )
+        if pick_result.returncode != 0:
+            subprocess.run(
+                git_cmd + ["cherry-pick", "--abort"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return UpdateReplayResult(
+                skipped_commits=skipped_commits,
+                replayed_commits=replayed_commits,
+                conflicted_commit=commit,
+                succeeded=False,
+            )
+        replayed_commits.append(commit)
+        if patch_id:
+            seen_patch_ids.add(patch_id)
+
+    return UpdateReplayResult(
+        skipped_commits=skipped_commits,
+        replayed_commits=replayed_commits,
+        conflicted_commit=None,
+        succeeded=True,
+    )
+
+
+def _update_commit_patch_id(
+    git_cmd: list[str],
+    cwd: Path,
+    commit: str,
+) -> str | None:
+    try:
+        show_result = subprocess.run(
+            git_cmd + ["show", "--no-ext-diff", "--no-color", commit],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        patch_id_result = subprocess.run(
+            git_cmd + ["patch-id", "--stable"],
+            cwd=cwd,
+            input=show_result.stdout,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        patch_id = (patch_id_result.stdout or "").split()
+        return patch_id[0] if patch_id else None
+    except Exception:
+        return None
+
+
+def _format_update_commit_list(commits: list[str]) -> str:
+    if not commits:
+        return "none"
+    short_commits = ", ".join(commit[:8] for commit in commits)
+    return f"{len(commits)} ({short_commits})"
+
+
+def _collect_update_final_report(
+    git_cmd: list[str],
+    cwd: Path,
+    update_snapshot: UpdateSnapshot,
+    update_rescue_ref: str | None,
+    replay_result: UpdateReplayResult,
+    auto_stash_ref: str | None,
+    gateway_service_health: str,
+) -> dict[str, object]:
+    final_head_result = subprocess.run(
+        git_cmd + ["rev-parse", "HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    final_head = getattr(final_head_result, "stdout", "").strip() or "unknown"
+
+    final_status_result = subprocess.run(
+        git_cmd + ["status", "--short", "--branch"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    final_git_status = getattr(final_status_result, "stdout", "").strip() or "clean"
+
+    return {
+        "old_head": update_snapshot.head_before,
+        "new_head": final_head,
+        "target_ref": update_snapshot.upstream_ref,
+        "rescue_ref": update_rescue_ref,
+        "local_commits_preserved": list(update_snapshot.ahead_commits),
+        "local_commits_skipped": list(replay_result.skipped_commits),
+        "local_commits_replayed": list(replay_result.replayed_commits),
+        "replay_conflict_commit": replay_result.conflicted_commit,
+        "autostash_ref_preserved": auto_stash_ref,
+        "final_git_status": final_git_status,
+        "gateway_service_health": gateway_service_health,
+    }
+
+
+def _print_update_final_report(report: dict[str, object]) -> None:
+    print()
+    print("Update report")
+    print(f"  Old HEAD: {report.get('old_head') or 'unknown'}")
+    print(f"  New HEAD: {report.get('new_head') or 'unknown'}")
+    print(f"  Target ref: {report.get('target_ref') or 'unknown'}")
+    print(f"  Rescue ref: {report.get('rescue_ref') or 'none'}")
+    print(
+        f"  Local commits preserved: {_format_update_commit_list(list(report.get('local_commits_preserved') or []))}"
+    )
+    print(
+        "  Local commits skipped as upstream-equivalent: "
+        f"{_format_update_commit_list(list(report.get('local_commits_skipped') or []))}"
+    )
+    print(
+        f"  Local commits replayed: {_format_update_commit_list(list(report.get('local_commits_replayed') or []))}"
+    )
+    print(
+        f"  Replay conflict commit: {report.get('replay_conflict_commit') or 'none'}"
+    )
+    print(
+        "  Autostash ref preserved: "
+        f"{report.get('autostash_ref_preserved') or 'none'}"
+    )
+    print("  Final git status:")
+    final_git_status = str(report.get('final_git_status') or 'clean')
+    if final_git_status == "clean":
+        print("    clean")
+    else:
+        for line in final_git_status.splitlines():
+            print(f"    {line}")
+    print(
+        f"  Gateway/service health: {report.get('gateway_service_health') or 'not reached'}"
+    )
 
 
 def _stash_local_changes_if_needed(git_cmd: list[str], cwd: Path) -> Optional[str]:
@@ -5719,36 +6008,10 @@ def _restore_stashed_changes(
         # skill sync, and gateway restart.
         return False
 
-    stash_selector = _resolve_stash_selector(git_cmd, cwd, stash_ref)
-    if stash_selector is None:
-        print(
-            "⚠ Local changes were restored, but Hermes couldn't find the stash entry to drop."
-        )
-        print(
-            "  The stash was left in place. You can remove it manually after checking the result."
-        )
-        _print_stash_cleanup_guidance(stash_ref)
-    else:
-        drop = subprocess.run(
-            git_cmd + ["stash", "drop", stash_selector],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-        )
-        if drop.returncode != 0:
-            print(
-                "⚠ Local changes were restored, but Hermes couldn't drop the saved stash entry."
-            )
-            if drop.stdout.strip():
-                print(drop.stdout.strip())
-            if drop.stderr.strip():
-                print(drop.stderr.strip())
-            print(
-                "  The stash was left in place. You can remove it manually after checking the result."
-            )
-            _print_stash_cleanup_guidance(stash_ref, stash_selector)
-
-    print("⚠ Local changes were restored on top of the updated codebase.")
+    print("✓ Local changes were restored on top of the updated codebase.")
+    print("  The stash was preserved for manual cleanup later.")
+    print(f"  Stash ref: {stash_ref}")
+    print("  Remove it later with: git stash drop <stash@{N}>")
     print("  Review `git diff` / `git status` if Hermes behaves unexpectedly.")
     return True
 
@@ -6668,8 +6931,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # Always update against main
         branch = "main"
 
+        switched_from_original_branch = current_branch != "main"
+
         # If user is on a non-main branch or detached HEAD, switch to main
-        if current_branch != "main":
+        # before collecting the update snapshot so the replay logic only sees
+        # commits from the branch we are actually updating.
+        if switched_from_original_branch:
             label = (
                 "detached HEAD"
                 if current_branch == "HEAD"
@@ -6688,6 +6955,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         else:
             auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
 
+        update_snapshot = collect_update_snapshot(git_cmd, PROJECT_ROOT)
+        update_rescue_ref = create_update_rescue_ref(
+            git_cmd, PROJECT_ROOT, update_snapshot
+        )
+
         prompt_for_restore = auto_stash_ref is not None and (
             gateway_mode or (sys.stdin.isatty() and sys.stdout.isatty())
         )
@@ -6704,7 +6976,25 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         if commit_count == 0:
             _invalidate_update_cache()
-            # Restore stash and switch back to original branch if we moved
+            if current_branch not in ("main", "HEAD"):
+                restore_branch_result = subprocess.run(
+                    git_cmd + ["checkout", current_branch],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if restore_branch_result.returncode != 0:
+                    print(
+                        f"⚠ Update completed, but failed to restore original branch '{current_branch}'."
+                    )
+                    if restore_branch_result.stderr.strip():
+                        print(f"  {restore_branch_result.stderr.strip()}")
+                    if auto_stash_ref is not None:
+                        print(
+                            f"  Local changes remain preserved in git stash (ref: {auto_stash_ref})."
+                        )
+                    sys.exit(1)
             if auto_stash_ref is not None:
                 _restore_stashed_changes(
                     git_cmd,
@@ -6712,14 +7002,6 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     auto_stash_ref,
                     prompt_user=prompt_for_restore,
                     input_fn=gw_input_fn,
-                )
-            if current_branch not in ("main", "HEAD"):
-                subprocess.run(
-                    git_cmd + ["checkout", current_branch],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                    check=False,
                 )
             print("✓ Already up to date!")
             return
@@ -6782,14 +7064,26 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         f"  ℹ️  Local changes preserved in stash (ref: {auto_stash_ref})"
                     )
                     print(f"  Restore manually with: git stash apply")
-                else:
-                    _restore_stashed_changes(
-                        git_cmd,
-                        PROJECT_ROOT,
-                        auto_stash_ref,
-                        prompt_user=prompt_for_restore,
-                        input_fn=gw_input_fn,
-                    )
+
+        replay_result = replay_missing_update_commits(
+            git_cmd, PROJECT_ROOT, update_snapshot, update_rescue_ref
+        )
+        if not replay_result.succeeded:
+            print(
+                f"✗ Failed to replay local commits during update (conflict at {replay_result.conflicted_commit})."
+            )
+            _print_update_final_report(
+                _collect_update_final_report(
+                    git_cmd,
+                    PROJECT_ROOT,
+                    update_snapshot,
+                    update_rescue_ref,
+                    replay_result,
+                    auto_stash_ref,
+                    "not reached",
+                )
+            )
+            sys.exit(1)
 
         _invalidate_update_cache()
 
@@ -7023,6 +7317,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 _exit_code_path.write_text("0")
             except OSError:
                 pass
+
+        gateway_service_health = "not available"
 
         # Auto-restart ALL gateways after update.
         # The code update (git pull) is shared across all profiles, so every
@@ -7351,6 +7647,18 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         except Exception as e:
             logger.debug("Gateway restart during update failed: %s", e)
+        else:
+            if restarted_services or killed_pids:
+                health_parts = []
+                if restarted_services:
+                    health_parts.append(
+                        f"restarted: {', '.join(restarted_services)}"
+                    )
+                if killed_pids:
+                    health_parts.append(
+                        f"stopped manual gateway process(es): {len(killed_pids)}"
+                    )
+                gateway_service_health = "; ".join(health_parts)
 
         # Warn if legacy Hermes gateway unit files are still installed.
         # When both hermes.service (from a pre-rename install) and the
@@ -7384,6 +7692,53 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # Warn about stale dashboard processes — the dashboard has no
         # service manager, so we can only tell the user to restart them.
         _warn_stale_dashboard_processes()
+
+        if switched_from_original_branch and current_branch != "HEAD":
+            restore_branch_result = subprocess.run(
+                git_cmd + ["checkout", current_branch],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if restore_branch_result.returncode != 0:
+                final_report = _collect_update_final_report(
+                    git_cmd,
+                    PROJECT_ROOT,
+                    update_snapshot,
+                    update_rescue_ref,
+                    replay_result,
+                    auto_stash_ref,
+                    gateway_service_health,
+                )
+                print(
+                    f"⚠ Update completed, but failed to restore original branch '{current_branch}'."
+                )
+                if restore_branch_result.stderr.strip():
+                    print(f"  {restore_branch_result.stderr.strip()}")
+                _print_update_final_report(final_report)
+                sys.exit(1)
+
+        if auto_stash_ref is not None:
+            _restore_stashed_changes(
+                git_cmd,
+                PROJECT_ROOT,
+                auto_stash_ref,
+                prompt_user=prompt_for_restore,
+                input_fn=gw_input_fn,
+            )
+
+        final_report = _collect_update_final_report(
+            git_cmd,
+            PROJECT_ROOT,
+            update_snapshot,
+            update_rescue_ref,
+            replay_result,
+            auto_stash_ref,
+            gateway_service_health,
+        )
+
+        _print_update_final_report(final_report)
 
         print()
         print("Tip: You can now select a provider and model:")
@@ -9086,6 +9441,73 @@ Examples:
         help="Which store to reset: 'all' (default), 'memory', or 'user'",
     )
 
+    _doctor_parser = memory_sub.add_parser(
+        "doctor",
+        help="Read-only audit of built-in memory, fact store, sessions, and skills",
+        description=(
+            "Run a read-only inventory of MEMORY.md, USER.md, the holographic "
+            "fact store, session_search, and installed skills.\n\n"
+            "This command does not write anything."
+        ),
+    )
+    _doctor_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compatibility flag; the doctor is always read-only",
+    )
+    _doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of human output",
+    )
+    _maintain_parser = memory_sub.add_parser(
+        "maintain",
+        help="Read-only maintenance planner for built-in memory and fact store",
+        description=(
+            "Generate a read-only maintenance plan for MEMORY.md, USER.md, the "
+            "fact store, session_search, and installed skills.\n\n"
+            "This command does not write anything."
+        ),
+    )
+    _maintain_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compatibility flag; the maintainer is always read-only",
+    )
+    _maintain_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of human output",
+    )
+    _maintain_parser.add_argument(
+        "--apply-safe",
+        action="store_true",
+        help="Apply only conservative, allowlisted maintenance actions",
+    )
+    _report_parser = memory_sub.add_parser(
+        "report",
+        help="Inspect read-only memory maintenance reports",
+        description=(
+            "Inspect read-only daily memory maintenance reports generated by the "
+            "systemd timer.\n\n"
+            "Use 'hermes memory report latest' to view the newest report bundle."
+        ),
+    )
+    _report_sub = _report_parser.add_subparsers(dest="report_command", required=True)
+    _report_latest = _report_sub.add_parser(
+        "latest",
+        help="Show the newest read-only memory maintenance report",
+        description=(
+            "Show the newest daily read-only memory maintenance report bundle.\n\n"
+            "This command only reads the log files under ~/.hermes/logs/memory-maintenance/."
+        ),
+    )
+    _report_latest.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of human output",
+    )
+
     def cmd_memory(args):
         sub = getattr(args, "memory_command", None)
         if sub == "off":
@@ -9143,6 +9565,18 @@ Examples:
                 f"\n  Memory reset complete. New sessions will start with a blank slate."
             )
             print(f"  Files were in: {display_hermes_home()}/memories/\n")
+        elif sub == "doctor":
+            from hermes_cli.memory_doctor import cmd_memory_doctor
+
+            cmd_memory_doctor(args)
+        elif sub == "maintain":
+            from hermes_cli.memory_maintain import cmd_memory_maintain
+
+            cmd_memory_maintain(args)
+        elif sub == "report":
+            from hermes_cli.memory_report import cmd_memory_report
+
+            cmd_memory_report(args)
         else:
             from hermes_cli.memory_setup import memory_command
 
