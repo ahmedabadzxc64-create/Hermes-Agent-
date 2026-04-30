@@ -446,12 +446,14 @@ class SlackAdapter(BasePlatformAdapter):
             async def handle_message_event(event, say):
                 await self._handle_slack_message(event)
 
-            # Acknowledge app_mention events to prevent Bolt 404 errors.
-            # The "message" handler above already processes @mentions in
-            # channels, so this is intentionally a no-op to avoid duplicates.
+            # Handle app_mention events — fired when the bot is @mentioned in a
+            # channel.  Some Slack workspaces only deliver app_mention (not
+            # message.channels) for @mentions, so we forward to the main
+            # handler here.  The ts-based deduplicator in _handle_slack_message
+            # prevents double-processing when both events arrive.
             @self._app.event("app_mention")
             async def handle_app_mention(event, say):
-                pass
+                await self._handle_slack_message(event)
 
             # File lifecycle events can arrive around snippet uploads even when
             # the actual user message is what we care about. Ack them so Slack
