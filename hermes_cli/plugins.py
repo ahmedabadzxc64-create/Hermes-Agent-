@@ -847,6 +847,13 @@ class PluginManager:
                 logger.warning("PyYAML not installed – cannot load %s", manifest_file)
                 return None
             data = yaml.safe_load(manifest_file.read_text()) or {}
+            if not isinstance(data, dict):
+                logger.warning(
+                    "%s is not a mapping (got %s); skipping plugin.",
+                    manifest_file,
+                    type(data).__name__,
+                )
+                return None
 
             name = data.get("name", plugin_dir.name)
             key = f"{prefix}/{plugin_dir.name}" if prefix else name
