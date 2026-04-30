@@ -439,6 +439,7 @@ AUTHOR_MAP = {
     "sjtuwbh@gmail.com": "Cygra",
     "srhtsrht17@gmail.com": "Sertug17",
     "stephenschoettler@gmail.com": "stephenschoettler",
+    "binhnt.ht.92@gmail.com": "binhnt92",
     "tanishq231003@gmail.com": "yyovil",
     "taosiyuan163@153.com": "taosiyuan163",
     "tesseracttars@gmail.com": "tesseracttars-creator",
