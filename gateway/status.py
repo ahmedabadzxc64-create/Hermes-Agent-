@@ -104,13 +104,35 @@ def _get_scope_lock_path(scope: str, identity: str) -> Path:
 
 
 def _get_process_start_time(pid: int) -> Optional[int]:
-    """Return the kernel start time for a process when available."""
+    """Return the kernel start time for a process when available.
+
+    On Linux, reads /proc/<pid>/stat (field 22).
+    On macOS/BSD, falls back to ``ps -o lstart= -p <pid>`` and converts
+    the human-readable timestamp to epoch seconds.
+    """
+    # Linux: /proc/<pid>/stat field 22 is process start time in clock ticks.
     stat_path = Path(f"/proc/{pid}/stat")
     try:
-        # Field 22 in /proc/<pid>/stat is process start time (clock ticks).
         return int(stat_path.read_text().split()[21])
     except (FileNotFoundError, IndexError, PermissionError, ValueError, OSError):
-        return None
+        pass
+
+    # macOS / BSD fallback: use ps to get the process start time.
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5,
+        )
+        lstart = result.stdout.strip()
+        if lstart:
+            import time
+            # ps lstart format: "Mon Apr 27 12:09:00 2026"
+            return int(time.mktime(time.strptime(lstart, "%c")))
+    except Exception:
+        pass
+
+    return None
 
 
 def get_process_start_time(pid: int) -> Optional[int]:
@@ -119,16 +141,34 @@ def get_process_start_time(pid: int) -> Optional[int]:
 
 
 def _read_process_cmdline(pid: int) -> Optional[str]:
-    """Return the process command line as a space-separated string."""
+    """Return the process command line as a space-separated string.
+
+    On Linux, reads /proc/<pid>/cmdline.
+    On macOS/BSD, falls back to ``ps -o command= -p <pid>``.
+    """
+    # Linux: /proc/<pid>/cmdline (NUL-delimited)
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     try:
         raw = cmdline_path.read_bytes()
+        if raw:
+            return raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
     except (FileNotFoundError, PermissionError, OSError):
-        return None
+        pass
 
-    if not raw:
-        return None
-    return raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+    # macOS / BSD fallback: use ps to read the command line.
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5,
+        )
+        cmd = result.stdout.strip()
+        if cmd:
+            return cmd
+    except Exception:
+        pass
+
+    return None
 
 
 def _looks_like_gateway_process(pid: int) -> bool:
@@ -512,6 +552,20 @@ def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, 
                     and current_start != existing.get("start_time")
                 ):
                     stale = True
+
+                # When *both* stored and live start times are None (e.g.
+                # macOS where /proc is unavailable and ps also failed),
+                # verify the PID is actually a Hermes gateway process.
+                # If the live process is unrelated, the lock is stale.
+                if (
+                    not stale
+                    and existing.get("start_time") is None
+                    and current_start is None
+                ):
+                    cmdline = _read_process_cmdline(existing_pid)
+                    if cmdline is not None and "hermes" not in cmdline.lower():
+                        stale = True
+
                 # Check if process is stopped (Ctrl+Z / SIGTSTP) — stopped
                 # processes still respond to os.kill(pid, 0) but are not
                 # actually running. Treat them as stale so --replace works.

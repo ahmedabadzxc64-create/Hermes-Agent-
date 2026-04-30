@@ -475,6 +475,68 @@ class TestScopedLocks:
         assert reused_pid_lock.exists()
 
 
+    def test_acquire_scoped_lock_stale_when_pid_reused_null_start_time(self, tmp_path, monkeypatch):
+        """Regression test for #16376: stale lock with null start_time blocks
+        gateway when PID is reused by an unrelated macOS process.
+
+        Simulates macOS where /proc is unavailable: start_time is None in both
+        the lock record and the live process query. The fix verifies the live
+        process command line — if it's not a Hermes gateway, the lock is stale.
+        """
+        monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+        lock_path = tmp_path / "locks" / "telegram-bot-token-2bb80d537b1da3e3.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(json.dumps({
+            "pid": 574,
+            "start_time": None,  # macOS: /proc unavailable at write time
+            "kind": "hermes-gateway",
+        }))
+
+        # PID 574 is alive but is an unrelated process
+        monkeypatch.setattr(status.os, "kill", lambda pid, sig: None)
+        # Both start_time lookups return None (no /proc on macOS)
+        monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
+        # Command line shows it's NOT hermes
+        monkeypatch.setattr(
+            status, "_read_process_cmdline",
+            lambda pid: "/Applications/UURemote.app/Contents/MacOS/UURemote -startup",
+        )
+
+        acquired, existing = status.acquire_scoped_lock(
+            "telegram-bot-token", "secret", metadata={"platform": "telegram"},
+        )
+
+        assert acquired is True
+        payload = json.loads(lock_path.read_text())
+        assert payload["pid"] == os.getpid()
+
+    def test_acquire_scoped_lock_keeps_lock_when_pid_reused_is_hermes(self, tmp_path, monkeypatch):
+        """When the reused PID IS a hermes process (rare but possible),
+        the lock should NOT be treated as stale."""
+        monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+        lock_path = tmp_path / "locks" / "telegram-bot-token-2bb80d537b1da3e3.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(json.dumps({
+            "pid": 574,
+            "start_time": None,
+            "kind": "hermes-gateway",
+        }))
+
+        monkeypatch.setattr(status.os, "kill", lambda pid, sig: None)
+        monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
+        monkeypatch.setattr(
+            status, "_read_process_cmdline",
+            lambda pid: "python3 -m hermes_cli.main gateway run",
+        )
+
+        acquired, existing = status.acquire_scoped_lock(
+            "telegram-bot-token", "secret", metadata={"platform": "telegram"},
+        )
+
+        assert acquired is False
+        assert existing["pid"] == 574
+
+
 class TestTakeoverMarker:
     """Tests for the --replace takeover marker.
 
