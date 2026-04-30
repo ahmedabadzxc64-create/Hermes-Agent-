@@ -2602,7 +2602,14 @@ class AIAgent:
                 base_url=aux_base_url,
                 api_key=aux_api_key,
                 config_context_length=getattr(self, "_aux_compression_context_length_config", None),
-                provider=getattr(self, "provider", ""),
+                # Use the auxiliary model's own provider when it is explicitly set,
+                # falling back to the main model's provider only when the aux provider
+                # is unset or "auto".
+                # Passing the main provider unconditionally (e.g. "bedrock") causes
+                # the lookup to hit the Bedrock static table for a non-Bedrock model
+                # (e.g. an OpenRouter deepseek model), find no match, and fall back to
+                # the 128K default — triggering a false compression warning every session.
+                provider=(_aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(self, "provider", "")),
             )
 
             # Hard floor: the auxiliary compression model must have at least
