@@ -1160,6 +1160,68 @@ class TestRunJobConfigLogging:
             f"Expected 'failed to parse prefill messages' warning in logs, got: {[r.message for r in caplog.records]}"
 
 
+class TestRunJobScriptSkipIfEmpty:
+    def test_run_job_skips_llm_when_script_output_is_empty(self, tmp_path):
+        from cron.scheduler import SILENT_MARKER
+
+        job = {
+            "id": "skip-empty-job",
+            "name": "skip empty",
+            "prompt": "Check for changes.",
+            "script": "empty.py",
+            "script_skip_if_empty": True,
+        }
+        fake_db = MagicMock()
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("cron.scheduler._run_job_script", return_value=(True, "")), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            success, output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == SILENT_MARKER
+        assert "script_skip_if_empty" in output
+        mock_agent_cls.assert_not_called()
+
+    def test_run_job_runs_when_script_output_is_non_empty(self, tmp_path):
+        job = {
+            "id": "skip-empty-job-2",
+            "name": "skip empty 2",
+            "prompt": "Check for changes.",
+            "script": "non_empty.py",
+            "script_skip_if_empty": True,
+        }
+        fake_db = MagicMock()
+        fake_runtime = {
+            "provider": "openrouter",
+            "api_mode": "chat_completions",
+            "base_url": "http://127.0.0.1:4000/v1",
+            "api_key": "***",
+        }
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("cron.scheduler._run_job_script", return_value=(True, "actual output")), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=fake_runtime), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ran"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, _output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "ran"
+        mock_agent_cls.assert_called_once()
+
+
+
 class TestRunJobSkillBacked:
     def test_run_job_preserves_skill_env_passthrough_into_worker_thread(self, tmp_path):
         job = {
