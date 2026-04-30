@@ -14,6 +14,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from agent.codex_responses_adapter import _chat_messages_to_responses_input, _normalize_codex_response, _preflight_codex_input_items
@@ -900,8 +901,28 @@ class TestBuildSystemPrompt:
 
     def test_includes_datetime(self, agent):
         prompt = agent._build_system_prompt()
-        # Should contain current date info like "Conversation started:"
-        assert "Conversation started:" in prompt
+        # Should contain session-start timestamp (renamed from "Conversation started")
+        assert "Session started:" in prompt
+
+    def test_excludes_current_time_from_cached_prompt(self, agent):
+        """The cached system prompt must not contain 'Current time:' — that
+        belongs in the per-turn user message to preserve prompt cache."""
+        prompt = agent._build_system_prompt()
+        assert "Current time:" not in prompt
+
+    def test_timezone_display_format_aligns_with_10061(self, agent, monkeypatch):
+        """When a timezone is configured, the system prompt should include
+        ``Timezone: <IANA> (UTC±HH:MM)`` on a separate line — matching the
+        format from PR #10061 so the offset is visible even to agents that
+        don't understand IANA names."""
+        monkeypatch.setattr("hermes_time._cached_tz_name", "Asia/Hong_Kong")
+        monkeypatch.setattr("hermes_time._cached_tz", ZoneInfo("Asia/Hong_Kong"))
+        monkeypatch.setattr("hermes_time._cache_resolved", True)
+        prompt = agent._build_system_prompt()
+        # Must contain "Timezone: Asia/Hong_Kong (UTC+08:00)" on a separate line
+        assert "Timezone: Asia/Hong_Kong (UTC+08:00)" in prompt
+        # The timezone line must be separate from the timestamp, not inline
+        assert "Session started:" not in prompt.split("Timezone:")[0].split("\n")[-1].rstrip()
 
     def test_includes_nous_subscription_prompt(self, agent, monkeypatch):
         monkeypatch.setattr(run_agent, "build_nous_subscription_prompt", lambda tool_names: "NOUS SUBSCRIPTION BLOCK")
@@ -2181,6 +2202,26 @@ class TestHandleMaxIterations:
         kwargs = agent.client.chat.completions.create.call_args.kwargs
         assert "reasoning" not in kwargs.get("extra_body", {})
 
+    def test_summary_injects_current_time_into_user_message(self, agent):
+        """The max-iterations summary path should also include current time
+        in the user message so the agent knows 'now' even when recovering."""
+        resp = _mock_response(content="Summary")
+        agent.client.chat.completions.create.return_value = resp
+        agent._cached_system_prompt = "You are helpful."
+        messages = [{"role": "user", "content": "do stuff"}]
+
+        result = agent._handle_max_iterations(messages, 60)
+
+        assert result == "Summary"
+        kwargs = agent.client.chat.completions.create.call_args.kwargs
+        # The appended summary-request user message should contain current time
+        user_msgs = [m for m in kwargs["messages"] if m["role"] == "user"]
+        assert any("Current time:" in m.get("content", "") for m in user_msgs), \
+            "Current time should be injected into the summary user message"
+        # System prompt must NOT contain Current time
+        system_msgs = [m for m in kwargs["messages"] if m["role"] == "system"]
+        assert all("Current time:" not in m.get("content", "") for m in system_msgs)
+
 
 class TestRunConversation:
     """Tests for the main run_conversation method.
@@ -2209,6 +2250,36 @@ class TestRunConversation:
             result = agent.run_conversation("hello")
         assert result["final_response"] == "Final answer"
         assert result["completed"] is True
+
+    def test_turn_level_time_injected_into_user_message(self, agent, monkeypatch):
+        """Current time must be injected into the user message, not the
+        system prompt, to preserve the prompt cache prefix."""
+        self._setup_agent(agent)
+        captured = {}
+
+        def _capture_api_call(api_kwargs):
+            captured["api_kwargs"] = api_kwargs
+            return _mock_response(content="Done", finish_reason="stop")
+
+        with (
+            patch.object(agent, "_interruptible_api_call", side_effect=_capture_api_call),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["completed"] is True
+        # Current time should appear in a user message, NOT the system prompt
+        system_msg = captured["api_kwargs"]["messages"][0]
+        assert system_msg["role"] == "system"
+        assert "Current time:" not in system_msg["content"]
+        # Find the user message with the injection
+        user_msgs = [m for m in captured["api_kwargs"]["messages"] if m["role"] == "user"]
+        assert any("Current time:" in m.get("content", "") for m in user_msgs), \
+            "Current time should be injected into a user message"
+        # The cached system prompt must remain untouched
+        assert "Current time:" not in (agent._cached_system_prompt or "")
 
     def test_tool_calls_then_stop(self, agent):
         self._setup_agent(agent)

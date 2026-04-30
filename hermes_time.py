@@ -88,6 +88,46 @@ def get_timezone() -> Optional[ZoneInfo]:
     return _cached_tz
 
 
+def get_timezone_name() -> Optional[str]:
+    """Return the configured IANA timezone name (e.g. ``'Asia/Hong_Kong'``).
+
+    Returns ``None`` when no timezone is explicitly configured (server-local
+    mode).  Useful for including in prompts so the agent knows *which* zone
+    the timestamps refer to.
+    """
+    get_timezone()  # ensure cache is populated
+    return _cached_tz_name or None
+
+
+def get_timezone_display() -> Optional[str]:
+    """Return a human-readable timezone string for prompts.
+
+    Format: ``'Asia/Hong_Kong (UTC+08:00)'`` — IANA name plus UTC offset.
+    Aligns with PR #10061 so that agents which do not understand IANA
+    names can still determine the offset from the UTC±HH:MM portion.
+
+    Returns ``None`` when no timezone is explicitly configured.
+    """
+    tz_name = get_timezone_name()
+    if tz_name is None:
+        return None
+    tz_obj = get_timezone()
+    if tz_obj is None:
+        return tz_name
+    # Compute the current UTC offset (works for fixed-offset zones and
+    # IANA zones, including DST-aware ones).
+    _now = now()
+    offset = _now.utcoffset()
+    if offset is None:
+        return tz_name
+    total_seconds = int(offset.total_seconds())
+    sign = "+" if total_seconds >= 0 else "-"
+    hours = abs(total_seconds) // 3600
+    minutes = (abs(total_seconds) % 3600) // 60
+    offset_str = f"UTC{sign}{hours:02d}:{minutes:02d}"
+    return f"{tz_name} ({offset_str})"
+
+
 def now() -> datetime:
     """
     Return the current time as a timezone-aware datetime.
