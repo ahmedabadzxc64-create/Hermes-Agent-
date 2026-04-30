@@ -2211,6 +2211,7 @@ class FeishuAdapter(BasePlatformAdapter):
             data=data,
             message=message,
             sender_id=sender_id,
+            sender_type=getattr(sender, "sender_type", ""),
             chat_type=chat_type,
             message_id=message_id,
         )
@@ -2677,6 +2678,7 @@ class FeishuAdapter(BasePlatformAdapter):
         data: Any,
         message: Any,
         sender_id: Any,
+        sender_type: str = "",
         chat_type: str,
         message_id: str,
     ) -> None:
@@ -2725,6 +2727,7 @@ class FeishuAdapter(BasePlatformAdapter):
             user_name=sender_profile["user_name"],
             thread_id=getattr(message, "thread_id", None) or None,
             user_id_alt=sender_profile["user_id_alt"],
+            is_bot=str(sender_type or "").strip().lower() in {"bot", "app"},
         )
         normalized = MessageEvent(
             text=text,

@@ -3572,6 +3572,19 @@ class GatewayRunner:
             if allow_bots in ("mentions", "all"):
                 return True
 
+        # Feishu bot senders that passed the adapter's own group
+        # mention/policy gate can be treated as trusted collaboration
+        # traffic when explicitly enabled. This keeps human allowlists from
+        # blocking bot-only group session rebuilds after idle reset, while
+        # preserving the default "none" behavior.
+        if source.platform == Platform.FEISHU and getattr(source, "is_bot", False):
+            allow_bots = os.getenv("FEISHU_ALLOW_BOTS", "none").lower().strip()
+            if allow_bots == "all" or (
+                allow_bots == "mentions"
+                and source.chat_type in {"group", "forum"}
+            ):
+                return True
+
         # Discord role-based access (DISCORD_ALLOWED_ROLES): the adapter's
         # on_message pre-filter already verified role membership — if the
         # message reached here, the user passed that check. Authorize
