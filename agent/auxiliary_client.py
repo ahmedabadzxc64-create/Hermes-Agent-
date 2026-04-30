@@ -227,6 +227,7 @@ _API_KEY_PROVIDER_AUX_MODELS: Dict[str, str] = {
     "kilocode": "google/gemini-3-flash-preview",
     "ollama-cloud": "nemotron-3-nano:30b",
     "tencent-tokenhub": "hy3-preview",
+    "deepinfra": "mistralai/Mistral-Nemo-Instruct-2407",
 }
 
 # Vision-specific model overrides for direct providers.
