@@ -108,13 +108,17 @@ class TestSystemdServiceRefresh:
 
 
 class TestGeneratedSystemdUnits:
-    def test_user_unit_avoids_recursive_execstop_and_uses_extended_stop_timeout(self):
+    def test_user_unit_avoids_recursive_execstop_and_uses_pid_cleanup_with_extended_stop_timeout(self):
         unit = gateway_cli.generate_systemd_unit(system=False)
 
         assert "ExecStart=" in unit
         assert "ExecStop=" not in unit
+        assert "ExecStartPre=/usr/bin/rm -f " in unit
+        assert "ExecStopPost=/usr/bin/rm -f " in unit
+        assert "gateway.pid" in unit
         assert "ExecReload=/bin/kill -USR1 $MAINPID" in unit
         assert f"RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}" in unit
+        assert "KillMode=control-group" in unit
         # TimeoutStopSec must exceed the default drain_timeout (60s) so
         # systemd doesn't SIGKILL the cgroup before post-interrupt cleanup
         # (tool subprocess kill, adapter disconnect) runs — issue #8202.
@@ -127,13 +131,17 @@ class TestGeneratedSystemdUnits:
 
         assert "/home/test/.nvm/versions/node/v24.14.0/bin" in unit
 
-    def test_system_unit_avoids_recursive_execstop_and_uses_extended_stop_timeout(self):
+    def test_system_unit_avoids_recursive_execstop_and_uses_pid_cleanup_with_extended_stop_timeout(self):
         unit = gateway_cli.generate_systemd_unit(system=True)
 
         assert "ExecStart=" in unit
         assert "ExecStop=" not in unit
+        assert "ExecStartPre=/usr/bin/rm -f " in unit
+        assert "ExecStopPost=/usr/bin/rm -f " in unit
+        assert "gateway.pid" in unit
         assert "ExecReload=/bin/kill -USR1 $MAINPID" in unit
         assert f"RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}" in unit
+        assert "KillMode=control-group" in unit
         # TimeoutStopSec must exceed the default drain_timeout (60s) so
         # systemd doesn't SIGKILL the cgroup before post-interrupt cleanup
         # (tool subprocess kill, adapter disconnect) runs — issue #8202.

@@ -6268,9 +6268,9 @@ class GatewayRunner:
         active_agents = self._running_agent_count()
         # When running under a service manager (systemd/launchd), use the
         # service restart path: exit with code 75 so the service manager
-        # restarts us.  The detached subprocess approach (setsid + bash)
-        # doesn't work under systemd because KillMode=mixed kills all
-        # processes in the cgroup, including the detached helper.
+        # restarts us. The detached subprocess approach (setsid + bash)
+        # doesn't work under systemd because cgroup teardown kills the
+        # helper along with the old gateway process.
         _under_service = bool(os.environ.get("INVOCATION_ID"))  # systemd sets this
         if _under_service:
             self.request_restart(detached=False, via_service=True)
