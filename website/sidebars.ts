@@ -21,6 +21,7 @@ const sidebars: SidebarsConfig = {
       collapsed: true,
       items: [
         'user-guide/cli',
+        'user-guide/windows-wsl-quickstart',
         'user-guide/tui',
         'user-guide/configuration',
         'user-guide/configuring-models',
