@@ -211,6 +211,7 @@ class WebhookAdapter(BasePlatformAdapter):
             "sms",
             "whatsapp",
             "matrix",
+            "xmpp",
             "mattermost",
             "homeassistant",
             "email",
