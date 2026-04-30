@@ -3023,6 +3023,7 @@ class HermesCLI:
             if not text:
                 return
             self._stream_box_opened = True
+            self._stream_box_start = time.time()
             try:
                 from hermes_cli.skin_engine import get_active_skin
                 _skin = get_active_skin()
@@ -3031,6 +3032,7 @@ class HermesCLI:
             except Exception:
                 label = "⚕ Hermes"
                 _text_hex = "#FFF8DC"
+            label = f"{label} {time.strftime('%H:%M:%S')}"
             # Build a true-color ANSI escape for the response text color
             # so streamed content matches the Rich Panel appearance.
             try:
@@ -3076,7 +3078,16 @@ class HermesCLI:
         # Close the response box
         if self._stream_box_opened:
             w = shutil.get_terminal_size().columns
-            _cprint(f"{_ACCENT}╰{'─' * (w - 2)}╯{_RST}")
+            _bstart = getattr(self, "_stream_box_start", None)
+            _end = time.strftime("%H:%M:%S")
+            if _bstart:
+                _secs = time.time() - _bstart
+                _elapsed = f"{int(_secs // 60)}m{_secs % 60:.0f}s" if _secs >= 60 else f"{_secs:.1f}s"
+            else:
+                _elapsed = ""
+            _suffix = f" {_end} {_elapsed}"
+            _dash_count = max(w - 2 - len(_suffix), 0)
+            _cprint(f"{_ACCENT}╰{'─' * _dash_count}{_suffix}╯{_RST}")
 
     def _reset_stream_state(self) -> None:
         """Reset streaming state before each agent invocation."""
