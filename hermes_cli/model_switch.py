@@ -30,6 +30,7 @@ from hermes_cli.providers import (
     determine_api_mode,
     get_label,
     is_aggregator,
+    provider_plan_kind,
     resolve_provider_full,
 )
 from hermes_cli.model_normalize import (
@@ -891,14 +892,19 @@ def switch_model(
     if not validation.get("accepted"):
         override = False
         if user_providers:
-            for up in user_providers:
-                if isinstance(up, dict) and up.get("provider") == target_provider:
-                    cfg_models = up.get("models", [])
-                    if new_model in cfg_models or any(
-                        m.get("name") == new_model for m in cfg_models if isinstance(m, dict)
-                    ):
+            # user_providers is a dict: {provider_slug: config_dict}
+            for slug, cfg in user_providers.items():
+                if slug == target_provider:
+                    cfg_models = cfg.get("models", {})
+                    # Direct membership works for dict (keys) and list (strings)
+                    if new_model in cfg_models:
                         override = True
                         break
+                    # Also accept if models is a list of dicts with 'name' field
+                    if isinstance(cfg_models, list):
+                        if any(m.get("name") == new_model for m in cfg_models if isinstance(m, dict)):
+                            override = True
+                            break
         if override:
             validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
         else:
@@ -991,7 +997,7 @@ def list_authenticated_providers(
     """Detect which providers have credentials and list their curated models.
 
     Uses the curated model lists from hermes_cli/models.py (OPENROUTER_MODELS,
-    _PROVIDER_MODELS) — NOT the full models.dev catalog.  These are hand-picked
+    _PROVIDER_MODELS) — NOT the full models.dev catalog. These are hand-picked
     agentic models that work well as agent backends.
 
     Returns a list of dicts, each with:
@@ -1005,7 +1011,9 @@ def list_authenticated_providers(
 
     Only includes providers that have API keys set or are user-defined endpoints.
     """
+
     import os
+
     from agent.models_dev import (
         PROVIDER_TO_MODELS_DEV,
         fetch_models_dev,
@@ -1013,13 +1021,17 @@ def list_authenticated_providers(
     )
     from hermes_cli.auth import PROVIDER_REGISTRY
     from hermes_cli.models import (
-        OPENROUTER_MODELS, _PROVIDER_MODELS,
-        _MODELS_DEV_PREFERRED, _merge_with_models_dev, provider_model_ids,
+        OPENROUTER_MODELS,
+        _MODELS_DEV_PREFERRED,
+        _PROVIDER_MODELS,
+        _merge_with_models_dev,
+        provider_model_ids,
     )
 
     results: List[dict] = []
-    seen_slugs: set = set()  # lowercase-normalized to catch case variants (#9545)
-    seen_mdev_ids: set = set()  # prevent duplicate entries for aliases (e.g. kimi-coding + kimi-coding-cn)
+    seen_slugs: set[str] = set()
+    seen_mdev_ids: set[str] = set()
+
     # Effective base URLs of every built-in row we emit (normalized lower+rstrip).
     # Section 4 uses this to hide ``custom_providers`` entries that point at the
     # same endpoint as a built-in (e.g. a user-defined "my-dashscope" on
@@ -1051,6 +1063,35 @@ def list_authenticated_providers(
         normed = _norm_url(url)
         if normed:
             _builtin_endpoints.add(normed)
+
+    suppressed_builtin_slugs: set[str] = set()
+    preferred_custom_labels: set[str] = set()
+
+    def _register_custom_label(name: str) -> None:
+        raw = str(name or "").strip().lower()
+        if not raw:
+            return
+        preferred_custom_labels.add(raw)
+        try:
+            from hermes_cli.providers import custom_provider_slug
+
+            slug = custom_provider_slug(str(name or "")).strip().lower()
+            preferred_custom_labels.add(slug)
+            if slug.startswith("custom:"):
+                preferred_custom_labels.add(slug.removeprefix("custom:"))
+        except Exception:
+            pass
+
+    if isinstance(user_providers, dict):
+        for _ep_name, _ep_cfg in user_providers.items():
+            if not isinstance(_ep_cfg, dict):
+                continue
+            _register_custom_label(_ep_cfg.get("name", "") or _ep_name)
+    if isinstance(custom_providers, list):
+        for _entry in custom_providers:
+            if not isinstance(_entry, dict):
+                continue
+            _register_custom_label(_entry.get("name", ""))
 
     data = fetch_models_dev()
 
@@ -1092,6 +1133,19 @@ def list_authenticated_providers(
         if not live and is_current_lmstudio and current_model:
             live = [current_model]
         curated["lmstudio"] = live
+
+    def _picker_plan(provider_id: str, *, base_url: str = "") -> str:
+        plan = provider_plan_kind(provider_id, base_url)
+        if plan == "coding":
+            return plan
+        if provider_id in {"zai", "kimi-coding", "kimi-coding-cn"} and not base_url:
+            try:
+                from hermes_cli.auth import get_auth_status
+                status = get_auth_status(provider_id)
+                plan = provider_plan_kind(provider_id, str((status or {}).get("base_url") or ""))
+            except Exception:
+                pass
+        return plan
 
     # --- 1. Check Hermes-mapped providers ---
     for hermes_id, mdev_id in PROVIDER_TO_MODELS_DEV.items():
@@ -1154,6 +1208,7 @@ def list_authenticated_providers(
             "models": top,
             "total_models": total,
             "source": "built-in",
+            "plan": _picker_plan(slug),
         })
         seen_slugs.add(slug.lower())
         seen_mdev_ids.add(mdev_id)
@@ -1269,6 +1324,7 @@ def list_authenticated_providers(
             "models": top,
             "total_models": total,
             "source": "hermes",
+            "plan": _picker_plan(hermes_slug),
         })
         seen_slugs.add(pid.lower())
         seen_slugs.add(hermes_slug.lower())
@@ -1350,6 +1406,7 @@ def list_authenticated_providers(
             "models": _cp_top,
             "total_models": _cp_total,
             "source": "canonical",
+            "plan": _picker_plan(_cp.slug),
         })
         seen_slugs.add(_cp.slug.lower())
         _record_builtin_endpoint(_cp.slug)
@@ -1412,14 +1469,17 @@ def list_authenticated_providers(
                         models_list = list(fb)
 
             # Prefer the endpoint's live /models list when credentials are
-            # available. This keeps OpenAI-compatible relays (for example CRS)
-            # in sync when the server catalog changes without requiring the
-            # user to mirror every model into config.yaml.
+            # available, unless the provider explicitly opts out via
+            # discover_models: false (e.g. dedicated endpoints that expose
+            # the entire aggregator catalog via /models).
             api_key = str(ep_cfg.get("api_key", "") or "").strip()
             if not api_key:
                 key_env = str(ep_cfg.get("key_env", "") or "").strip()
                 api_key = os.environ.get(key_env, "").strip() if key_env else ""
-            if api_url and api_key:
+            discover = ep_cfg.get("discover_models", True)
+            if isinstance(discover, str):
+                discover = discover.lower() not in ("false", "no", "0")
+            if api_url and api_key and discover:
                 try:
                     from hermes_cli.models import fetch_api_models
                     live_models = fetch_api_models(api_key, api_url)
@@ -1437,6 +1497,7 @@ def list_authenticated_providers(
                 "total_models": len(models_list) if models_list else 0,
                 "source": "user-config",
                 "api_url": api_url,
+                "plan": _picker_plan(ep_name, base_url=api_url),
             })
             seen_slugs.add(ep_name.lower())
             seen_slugs.add(custom_provider_slug(display_name).lower())
@@ -1587,6 +1648,7 @@ def list_authenticated_providers(
                 "total_models": len(grp["models"]),
                 "source": "user-config",
                 "api_url": grp["api_url"],
+                "plan": _picker_plan(slug, base_url=grp["api_url"]),
             })
             seen_slugs.add(slug.lower())
             _section4_emitted_slugs.add(slug.lower())
